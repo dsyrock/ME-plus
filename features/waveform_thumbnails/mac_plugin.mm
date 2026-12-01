@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #include "reaper/reaper_plugin.h" // staged official SDK + pinned host-provided SWELL
 #include "peak_reader_pool.hpp"
+#include "fast_peaks.hpp"
 #include "wave_geometry.hpp"
 #include "waveform_file.hpp"
 #include "preview_seek.hpp"
@@ -13,7 +14,7 @@
 #include <tuple>
 #include <cstdlib>
 
-namespace mac {void draw(NSRect,NSTableView*,NSInteger);void layoutChanged();}
+namespace mac {void draw(NSRect,NSTableView*,NSInteger);void layoutChanged();void scrollStarted();void scrollEnded();}
 @interface MWTWaveCell : NSCell @end
 @implementation MWTWaveCell
 - (BOOL)isOpaque{return NO;}
@@ -23,9 +24,13 @@ namespace mac {void draw(NSRect,NSTableView*,NSInteger);void layoutChanged();}
 @end
 @interface MWTLayoutObserver : NSObject
 - (void)changed:(NSNotification*)note;
+- (void)scrollStarted:(NSNotification*)note;
+- (void)scrollEnded:(NSNotification*)note;
 @end
 @implementation MWTLayoutObserver
 - (void)changed:(NSNotification*)note{(void)note;mac::layoutChanged();}
+- (void)scrollStarted:(NSNotification*)note{(void)note;mac::scrollStarted();}
+- (void)scrollEnded:(NSNotification*)note{(void)note;mac::scrollEnded();}
 @end
 
 namespace mac {
@@ -43,17 +48,22 @@ int savedOrder=-1;
 bool layoutPending=false;
 uint64_t layoutAt=0;
 uint64_t nextScan{},revision{},ticket{},draws{},directReads{},sourceOpens{},rasterTick{};
+constexpr uint64_t scrollCooldownMs=250;
+uint64_t scrollingUntil{};
+bool liveScrolling=false,postScrollScanPending=false,rowsDirty=true;
 NSRange observedRange=NSMakeRange(NSNotFound,0);
 NSInteger observedRows=-1;
-std::string error;
+std::string currentDirectory,error;
 gaccel_register_t toggle{},refresh{},colorAction{},resetColorAction{};
 mwt::ColorSettings colors;
 mwt::PeakReaderPool readers;
+mwt::FastSourceDecoder fastDecoder;
 mwt::PreviewSeek previewSeek;
 int seekRow=-1;
-struct Wave {mwt::FileStamp stamp;mwt::PeakData data;int state=0;bool loading=false,tried=false,published=false,changed=false;uint64_t revision=0,ticket=0;};
+struct Wave {mwt::FileStamp stamp;mwt::PeakData data;int state=0;bool loading=false,diskChecked=false,tried=false,fastTried=false,published=false,changed=false;uint64_t revision=0,ticket=0;};
 std::map<std::string,Wave> cache;
 std::map<NSInteger,std::string> rows;
+std::map<NSInteger,std::string> rowPathCache;
 using Key=std::tuple<uint64_t,int,int,uint32_t>;
 struct Image {
   NSImage* image;size_t bytes;uint64_t used;
@@ -73,6 +83,7 @@ PCM_source* (*CreateSource)(const char*,bool);
 void (*DestroySource)(PCM_source*);
 double (*SourceLength)(PCM_source*,bool*);
 int (*Channels)(PCM_source*);
+int (*SampleRate)(PCM_source*);
 int (*BuildPeaks)(PCM_source*,int);
 int (*GetPeaks)(PCM_source*,double,double,int,int,int,double*);
 PCM_source* source=nullptr;
@@ -108,19 +119,41 @@ void saveLayout(bool force=false){auto* t=table();if(editing||!own||!t)return;NS
     layoutPending=true;layoutAt=now();}
   if(layoutPending&&(force||now()-layoutAt>=250)){auto a=std::to_string(savedOrder),b=std::to_string(savedWidth);SetExtState(section,"mac_wave_order",a.c_str(),true);SetExtState(section,"mac_wave_width",b.c_str(),true);layoutPending=false;}}
 void layoutChanged(){if(!editing)saveLayout();}
+bool isScrolling(uint64_t t){return liveScrolling||t<scrollingUntil;}
+void scrollStarted(){liveScrolling=true;scrollingUntil=now()+scrollCooldownMs;postScrollScanPending=true;}
+void scrollEnded(){liveScrolling=false;scrollingUntil=now()+80;postScrollScanPending=true;}
+void invalidateCell(NSInteger row){
+  auto* t=table();if(!own||!t||row<0)return;
+  NSInteger visual=[[t tableColumns] indexOfObjectIdenticalTo:own];
+  if(visual==NSNotFound)return;
+  NSRect rect=[t frameOfCellAtColumn:visual row:row];
+  if(!NSIsEmptyRect(rect))[t setNeedsDisplayInRect:rect];
+}
 void removeColumn(){previewSeek.cancel();if(!own)return;saveLayout(true);editing=true;int index=ownIndex();if(index>=0)ListView_DeleteColumn((HWND)table(),index);[own release];own=nil;logical=-1;editing=false;}
 void clearImages(){images.clear();imageBytes=0;}
 void stopSource(){if(source){if(building)BuildPeaks(source,2);DestroySource(source);}source=nullptr;building=false;sourcePath.clear();}
+void releaseCanceledJobs(const std::vector<mwt::PeakJob>& jobs){
+  for(const auto& job:jobs){
+    if(job.source&&DestroySource)DestroySource(job.source);
+    auto i=cache.find(mwt::pathUtf8(job.path));
+    if(i!=cache.end()&&i->second.ticket==job.ticket){
+      i->second.loading=false;
+      if(job.source)i->second.fastTried=false;
+      else i->second.tried=false;
+      i->second.ticket=0;
+    }
+  }
+}
 LRESULT parentProc(HWND,UINT,WPARAM,LPARAM);
-std::string resolve(int,const std::string&);
-void scan();
+std::string resolve(int,const std::string&,mwt::FileStamp* out=nullptr);
+void scan(bool scrolling=false,bool revalidate=false);
 void detach(){
   previewSeek.cancel();seekRow=-1;
-  stopSource();for(const auto& job:readers.retain({})){auto i=cache.find(mwt::pathUtf8(job.path));if(i!=cache.end()&&i->second.ticket==job.ticket){i->second.loading=false;i->second.tried=false;}}
-  rows.clear();removeColumn();
-  id t=table();if(t&&observer)[[NSNotificationCenter defaultCenter] removeObserver:observer name:nil object:t];
+  stopSource();releaseCanceledJobs(readers.retain({}));
+  rows.clear();rowPathCache.clear();currentDirectory.clear();rowsDirty=true;liveScrolling=false;scrollingUntil=0;postScrollScanPending=false;removeColumn();
+  if(observer)[[NSNotificationCenter defaultCenter] removeObserver:observer];
   HWND r=root();if(r&&original&&(WNDPROC)GetWindowLong(r,GWL_WNDPROC)==&parentProc)SetWindowLong(r,GWL_WNDPROC,(LONG_PTR)original);
-  [tables removeAllObjects];[roots removeAllObjects];original=nullptr;nextScan=0;
+  [tables removeAllObjects];[roots removeAllObjects];original=nullptr;nextScan=0;observedRange=NSMakeRange(NSNotFound,0);observedRows=-1;
 }
 LRESULT parentProc(HWND w,UINT message,WPARAM wp,LPARAM lp){
   WNDPROC next=original;
@@ -153,9 +186,10 @@ LRESULT parentProc(HWND w,UINT message,WPARAM wp,LPARAM lp){
     if(hdr->code==LVN_GETDISPINFO){auto* n=(NMLVDISPINFO*)lp;if(index>=0&&n->item.iSubItem==index){if(n->item.pszText&&n->item.cchTextMax)n->item.pszText[0]=0;n->item.state=0;n->item.iImage=-1;return 0;}}
     if(hdr->code==NM_CUSTOMDRAW&&index>=0&&((NMLVCUSTOMDRAW*)lp)->iSubItem==index)return 0;
     if(hdr->code==LVN_COLUMNCLICK&&index>=0&&((NMLISTVIEW*)lp)->iSubItem==index)return 0;
+    if(hdr->code==LVN_COLUMNCLICK){rowsDirty=true;nextScan=0;}
   }}
-  if(message==WM_COMMAND){int cmd=LOWORD(wp);if(cmd==42172||(cmd>=42338&&cmd<=42347)||cmd==42359){removeColumn();editing=true;LRESULT result=next?next(w,message,wp,lp):0;editing=false;nextScan=now()+150;return result;}}
-  if(message==WM_COMMAND)nextScan=0;
+  if(message==WM_COMMAND){int cmd=LOWORD(wp);if(cmd==42172||(cmd>=42338&&cmd<=42347)||cmd==42359){removeColumn();editing=true;LRESULT result=next?next(w,message,wp,lp):0;editing=false;rowsDirty=true;nextScan=now()+150;return result;}}
+  if(message==WM_COMMAND){rowsDirty=true;nextScan=0;}
   return next?next(w,message,wp,lp):0;
 }
 bool addColumn(){auto* t=table();if(!t||editing)return false;if(ownIndex()>=0)return true;
@@ -180,67 +214,155 @@ bool findView(NSView* view){
     [roots addObject:view];[tables addObject:list];original=proc;SetWindowLong((HWND)view,GWL_WNDPROC,(LONG_PTR)&parentProc);nextScan=now()+150;
     [[NSNotificationCenter defaultCenter] addObserver:observer selector:@selector(changed:) name:NSTableViewColumnDidMoveNotification object:list];
     [[NSNotificationCenter defaultCenter] addObserver:observer selector:@selector(changed:) name:NSTableViewColumnDidResizeNotification object:list];
+    if(NSScrollView* sv=[(NSTableView*)list enclosingScrollView]){
+      [[NSNotificationCenter defaultCenter] addObserver:observer selector:@selector(scrollStarted:) name:NSScrollViewWillStartLiveScrollNotification object:sv];
+      [[NSNotificationCenter defaultCenter] addObserver:observer selector:@selector(scrollEnded:) name:NSScrollViewDidEndLiveScrollNotification object:sv];
+    }
     return true;
   }
   for(NSView* child in [view subviews])if(findView(child))return true;
   return false;
 }
-std::string resolve(int row,const std::string& directory){
+std::string resolve(int row,const std::string& directory,mwt::FileStamp* out){
   std::string name=item(row,0),ext=item(row,3);if(name.empty()||name=="..")return {};
   if(!ext.empty()&&ext[0]=='.')ext.erase(0,1);
   std::vector<std::string> names{name};if(!ext.empty()&&ext.find_first_of("/\\ <>|")==std::string::npos)names.push_back(name+"."+ext);
   for(const auto& value:names){std::filesystem::path p(value);std::string suffix=p.extension().string();if(suffix.empty()||!mwt::waveformExtension(suffix)||!IsMediaExtension(suffix.c_str()+1,false))continue;
     if(!p.is_absolute()){std::filesystem::path d(directory);if(!d.is_absolute())continue;p=d/p;}
-    mwt::FileStamp stamp;if(mwt::fileStamp(mwt::pathWide(p.string()),stamp))return p.lexically_normal().string();}
+    mwt::FileStamp stamp;if(mwt::fileStamp(mwt::pathWide(p.string()),stamp)){if(out)*out=stamp;return p.lexically_normal().string();}}
   return {};
 }
-void scan(){
-  auto* t=table();NSRange range=[t rowsInRect:[t visibleRect]];if(range.location==NSNotFound){rows.clear();return;}
-  int first=int(range.location),last=std::min(int([t numberOfRows]),first+int(range.length)+2);
-  std::map<NSInteger,std::string> next;std::vector<int> missing;std::string directory=text(GetDlgItem(root(),1002));
-  for(int row=first;row<last;++row){auto path=resolve(row,directory);if(path.empty()){auto ext=item(row,3);if(mwt::waveformExtension(ext)&&IsMediaExtension(ext.c_str(),false))missing.push_back(row);}else next[row]=path;}
-  if(!missing.empty()&&GetToggleState(32063,42026)==0){bool leading=GetToggleState(32063,42134)==1;
-    SendMessage(root(),WM_COMMAND,42026,0);
-    try {for(int row:missing){auto path=resolve(row,directory);if(!path.empty())next[row]=path;}}
-    catch(...){SendMessage(root(),WM_COMMAND,42026,0);if(leading&&GetToggleState(32063,42134)!=1)SendMessage(root(),WM_COMMAND,42134,0);throw;}
-    SendMessage(root(),WM_COMMAND,42026,0);if(leading&&GetToggleState(32063,42134)!=1)SendMessage(root(),WM_COMMAND,42134,0);
+void scan(bool scrolling,bool revalidate){
+  auto* t=table();NSRange range=[t rowsInRect:[t visibleRect]];
+  NSInteger count=[t numberOfRows];
+  std::string directory=text(GetDlgItem(root(),1002));
+  bool dataReset=rowsDirty||directory!=currentDirectory||count!=observedRows;
+  rowsDirty=false;
+  if(dataReset){rowPathCache.clear();currentDirectory=directory;}
+  if(range.location==NSNotFound){rows.clear();return;}
+  int first=int(range.location),last=std::min(int(count),first+int(range.length)+2);
+  std::map<NSInteger,std::string> next;std::map<NSInteger,mwt::FileStamp> stamps;std::vector<int> missing;
+  for(int row=first;row<last;++row){
+    if(!dataReset&&!revalidate){
+      auto cached=rowPathCache.find(row);
+      if(cached!=rowPathCache.end()){
+        auto w=cache.find(cached->second);
+        if(w!=cache.end()){next.emplace(row,cached->second);stamps[row]=w->second.stamp;continue;}
+      }
+    }
+    mwt::FileStamp st{};
+    auto path=resolve(row,directory,&st);
+    if(path.empty()){
+      auto ext=item(row,3);
+      if(mwt::waveformExtension(ext)&&IsMediaExtension(ext.c_str(),false)){
+        auto cached=rowPathCache.find(row);
+        if(cached!=rowPathCache.end()&&mwt::fileStamp(mwt::pathWide(cached->second),st))path=cached->second;
+        else missing.push_back(row);
+      }
+    }
+    if(!path.empty()){next[row]=path;stamps[row]=st;rowPathCache[row]=path;}
   }
-  for(auto i=next.begin();i!=next.end();){mwt::FileStamp stamp;if(!mwt::fileStamp(mwt::pathWide(i->second),stamp)){i=next.erase(i);continue;}
-    auto [entry,inserted]=cache.try_emplace(i->second);if(inserted||!(entry->second.stamp==stamp)){if(sourcePath==i->second)stopSource();entry->second=Wave{};entry->second.stamp=stamp;entry->second.revision=++revision;entry->second.changed=!inserted;}
-    ++i;}
-  bool changed=rows!=next;rows=std::move(next);if(changed)[t setNeedsDisplay:YES];
+  if(!missing.empty()){
+    if(scrolling){postScrollScanPending=true;}
+    else if(GetToggleState(32063,42026)==0){
+      bool leading=GetToggleState(32063,42134)==1;
+      SendMessage(root(),WM_COMMAND,42026,0);
+      try {for(int row:missing){mwt::FileStamp st{};auto path=resolve(row,directory,&st);if(!path.empty()){next[row]=path;stamps[row]=st;rowPathCache[row]=path;}}}
+      catch(...){SendMessage(root(),WM_COMMAND,42026,0);if(leading&&GetToggleState(32063,42134)!=1)SendMessage(root(),WM_COMMAND,42134,0);throw;}
+      SendMessage(root(),WM_COMMAND,42026,0);if(leading&&GetToggleState(32063,42134)!=1)SendMessage(root(),WM_COMMAND,42134,0);
+    }
+  }
+  if(!scrolling)postScrollScanPending=false;
+  for(const auto& [row,path]:next){
+    auto stamp=stamps.at(row);
+    auto [entry,inserted]=cache.try_emplace(path);
+    if(inserted||!(entry->second.stamp==stamp)){if(sourcePath==path)stopSource();entry->second=Wave{};entry->second.stamp=stamp;entry->second.revision=++revision;entry->second.changed=!inserted;}
+  }
+  std::vector<NSInteger> justRevealed;
+  for(const auto& [row,path]:next){
+    auto prev=rows.find(row);
+    auto& wave=cache.at(path);
+    if((prev==rows.end()||prev->second!=path)&&wave.state==1){wave.published=true;justRevealed.push_back(row);}
+  }
+  bool changed=rows!=next;rows=std::move(next);
+  if(dataReset){if(changed)[t setNeedsDisplay:YES];}
+  else for(NSInteger r:justRevealed)invalidateCell(r);
   std::set<std::wstring> paths;for(const auto& row:rows)paths.insert(mwt::pathWide(row.second));
   if(source&&paths.find(mwt::pathWide(sourcePath))==paths.end())stopSource();
-  for(const auto& job:readers.retain(paths)){auto i=cache.find(mwt::pathUtf8(job.path));if(i!=cache.end()&&i->second.ticket==job.ticket){i->second.loading=false;i->second.tried=false;}}
+  releaseCanceledJobs(readers.retain(paths));
 }
-void dataTick(){
-  for(auto& result:readers.take()){auto i=cache.find(mwt::pathUtf8(result.job.path));if(i==cache.end()||i->second.ticket!=result.job.ticket||i->second.revision!=result.job.revision)continue;
+void dataTick(bool scrolling){
+  for(auto& result:readers.take()){
+    const bool fromFast=result.job.source!=nullptr;
+    if(result.job.source&&DestroySource){DestroySource(result.job.source);result.job.source=nullptr;}
+    auto i=cache.find(mwt::pathUtf8(result.job.path));if(i==cache.end()||i->second.ticket!=result.job.ticket||i->second.revision!=result.job.revision)continue;
     auto& wave=i->second;wave.loading=false;
     mwt::FileStamp current;
-    if(!mwt::fileStamp(result.job.path,current)||!(current==wave.stamp)){nextScan=0;wave.tried=false;continue;}
-    if(result.result==mwt::PeakResult::Ready){wave.data=result.data;wave.state=1;++directReads;}
-    else if(result.result==mwt::PeakResult::Stale)wave.changed=true;}
-  for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state||wave.loading||wave.tried)continue;wave.tried=true;
-    std::array<char,32768> peak{};PeakName(row.second.c_str(),peak.data(),int(peak.size()),false);mwt::FileStamp stamp;
-    if(!wave.changed&&mwt::fileStamp(mwt::pathWide(peak.data()),stamp)&&stamp.time>=wave.stamp.time){wave.ticket=++ticket;wave.loading=true;if(!readers.submit({mwt::pathWide(row.second),mwt::pathWide(peak.data()),wave.stamp,wave.revision,wave.ticket}))wave.loading=false;}}
-  // Only one unfinished REAPER builder is advanced per main-thread tick.
-  if(source){if(now()-buildStart>30000){cache[sourcePath].state=-1;stopSource();}
-    else if(!building||BuildPeaks(source,1)==0){if(building){BuildPeaks(source,2);building=false;}
-      auto& wave=cache.at(sourcePath);bool qn=false;double length=SourceLength(source,&qn);int channels=Channels(source);
-      if(!qn&&length>0&&channels>0&&channels<=128){std::vector<double> b(mwt::peakBins*channels*2);int count=GetPeaks(source,mwt::peakBins/length,0,channels,mwt::peakBins,0,b.data())&0xfffff;
-        if(count>0&&count<=mwt::peakBins){for(int x=0;x<mwt::peakBins;++x){int k=std::min(x,count-1);float hi=0,lo=0;for(int ch=0;ch<channels;++ch){hi=std::max(hi,float(b[k*channels+ch]));lo=std::min(lo,float(b[mwt::peakBins*channels+k*channels+ch]));}wave.data.high[x]=std::clamp(hi,-1.f,1.f);wave.data.low[x]=std::clamp(lo,-1.f,1.f);wave.data.peak=std::max({wave.data.peak,hi,-lo});}wave.state=1;}else wave.state=-1;
-      }else wave.state=-1;stopSource();}}
-  if(!source)for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state||wave.loading||!wave.tried)continue;
-    if(!mwt::waveformPath(row.second)){wave.state=-1;continue;}
-    std::array<char,32768> peak{};PeakName(row.second.c_str(),peak.data(),int(peak.size()),false);mwt::FileStamp peakStamp;
-    if(wave.changed||(mwt::fileStamp(mwt::pathWide(peak.data()),peakStamp)&&peakStamp.time<wave.stamp.time)){
-      ClearPeakCache();std::filesystem::path p(peak.data());std::error_code ec;
-      mwt::FileStamp existing;if(p.extension()==".reapeaks"&&mwt::fileStamp(mwt::pathWide(p.string()),existing))std::filesystem::remove(p,ec);
-      if(ec){wave.state=-1;error="Cannot invalidate stale REAPER peak cache: "+ec.message();continue;}}
-    sourcePath=row.second;++sourceOpens;source=CreateSource(sourcePath.c_str(),true);if(!source){wave.state=-1;sourcePath.clear();continue;}buildStart=now();building=BuildPeaks(source,0)!=0;break;}
-  for(const auto& row:rows)if(cache.at(row.second).loading)return;
-  bool changed=false;for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state==1&&!wave.published){wave.published=true;changed=true;}}
-  if(changed)[table() setNeedsDisplay:YES];
+    if(!mwt::fileStamp(result.job.path,current)||!(current==wave.stamp)){nextScan=0;wave.tried=false;wave.fastTried=false;continue;}
+    if(result.result==mwt::PeakResult::Ready){
+      wave.data=result.data;wave.state=1;++directReads;
+      if(!result.diskHit)readers.saveThumbnail(result.job.path,wave.stamp,result.data);
+    }else if(fromFast){wave.fastTried=true;}
+    else if(result.result==mwt::PeakResult::Stale)wave.changed=true;
+  }
+  const auto started=now();const uint64_t budgetMs=scrolling?2:6;
+  const unsigned maxInflight=std::max<unsigned>(4,readers.workerCount()*3);
+  for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state||wave.loading)continue;
+    auto widePath=mwt::pathWide(row.second);
+    if(readers.diskEnabled()&&!wave.diskChecked){
+      if(readers.diskLoaded())wave.diskChecked=true;
+      mwt::PeakData cachedData;
+      if(readers.lookupThumbnail(widePath,wave.stamp,cachedData)){wave.data=cachedData;wave.state=1;wave.diskChecked=true;continue;}
+    }
+    if(!wave.tried){
+      if(now()-started>=budgetMs)break;
+      wave.tried=true;
+      std::array<char,32768> peak{};PeakName(row.second.c_str(),peak.data(),int(peak.size()),false);mwt::FileStamp stamp;
+      if(!wave.changed&&mwt::fileStamp(mwt::pathWide(peak.data()),stamp)&&stamp.time>=wave.stamp.time){
+        wave.ticket=++ticket;wave.loading=true;
+        if(!readers.submit({widePath,mwt::pathWide(peak.data()),wave.stamp,wave.revision,wave.ticket},true))wave.loading=false;
+        continue;
+      }
+    }
+    if(!scrolling&&!wave.fastTried&&SampleRate&&fastDecoder.usable()){
+      if(readers.inflightSourceCount()>=maxInflight||now()-started>=budgetMs)break;
+      wave.fastTried=true;
+      if(!mwt::waveformPath(row.second)){wave.state=-1;continue;}
+      ++sourceOpens;
+      PCM_source* src=CreateSource(row.second.c_str(),true);
+      if(!src){wave.state=-1;continue;}
+      bool qn=false;double length=SourceLength(src,&qn);int ch=Channels(src);double sr=double(SampleRate(src));
+      if(qn||!std::isfinite(length)||length<=0.0||ch<=0||ch>128||sr<1.0){DestroySource(src);wave.state=-1;continue;}
+      if(!fastDecoder.verifyAbi(src,length,ch,sr)){DestroySource(src);continue;}
+      wave.ticket=++ticket;
+      mwt::PeakJob job;
+      job.path=widePath;job.stamp=wave.stamp;job.revision=wave.revision;job.ticket=wave.ticket;
+      job.source=src;job.length=length;job.sampleRate=sr;job.channels=ch;
+      job.isPcm=mwt::FastSourceDecoder::isPcmExtension(row.second);
+      job.decodeFn=&mwt::FastSourceDecoder::compute;
+      if(!readers.submit(std::move(job),true)){DestroySource(src);wave.fastTried=false;}
+      else wave.loading=true;
+    }
+  }
+  if(!scrolling){
+    // Only one unfinished REAPER builder is advanced per main-thread tick.
+    if(source){if(now()-buildStart>30000){cache[sourcePath].state=-1;stopSource();}
+      else if(!building||BuildPeaks(source,1)==0){if(building){BuildPeaks(source,2);building=false;}
+        auto& wave=cache.at(sourcePath);bool qn=false;double length=SourceLength(source,&qn);int channels=Channels(source);
+        if(!qn&&length>0&&channels>0&&channels<=128){std::vector<double> b(mwt::peakBins*channels*2);int count=GetPeaks(source,mwt::peakBins/length,0,channels,mwt::peakBins,0,b.data())&0xfffff;
+          if(count>0&&count<=mwt::peakBins){for(int x=0;x<mwt::peakBins;++x){int k=std::min(x,count-1);float hi=0,lo=0;for(int ch=0;ch<channels;++ch){hi=std::max(hi,float(b[k*channels+ch]));lo=std::min(lo,float(b[mwt::peakBins*channels+k*channels+ch]));}wave.data.high[x]=std::clamp(hi,-1.f,1.f);wave.data.low[x]=std::clamp(lo,-1.f,1.f);wave.data.peak=std::max({wave.data.peak,hi,-lo});}wave.state=1;readers.saveThumbnail(mwt::pathWide(sourcePath),wave.stamp,wave.data);}else wave.state=-1;
+        }else wave.state=-1;stopSource();}}
+    if(!source)for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state||wave.loading||!wave.tried)continue;
+      if(SampleRate&&fastDecoder.usable()&&!wave.fastTried)continue;
+      if(!mwt::waveformPath(row.second)){wave.state=-1;continue;}
+      std::array<char,32768> peak{};PeakName(row.second.c_str(),peak.data(),int(peak.size()),false);mwt::FileStamp peakStamp;
+      if(wave.changed||(mwt::fileStamp(mwt::pathWide(peak.data()),peakStamp)&&peakStamp.time<wave.stamp.time)){
+        ClearPeakCache();std::filesystem::path p(peak.data());std::error_code ec;
+        mwt::FileStamp existing;if(p.extension()==".reapeaks"&&mwt::fileStamp(mwt::pathWide(p.string()),existing))std::filesystem::remove(p,ec);
+        if(ec){wave.state=-1;error="Cannot invalidate stale REAPER peak cache: "+ec.message();continue;}}
+      sourcePath=row.second;++sourceOpens;source=CreateSource(sourcePath.c_str(),true);if(!source){wave.state=-1;sourcePath.clear();continue;}buildStart=now();building=BuildPeaks(source,0)!=0;break;}
+  }
+  for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state==1&&!wave.published){wave.published=true;invalidateCell(row.first);}}
 }
 void draw(NSRect frame,NSTableView* t,NSInteger row){
   if(t!=table()||row<0)return;auto r=rows.find(row);if(r==rows.end())return;auto& wave=cache.at(r->second);if(wave.state!=1||!wave.published)return;
@@ -270,53 +392,80 @@ void draw(NSRect frame,NSTableView* t,NSInteger row){
 }
 void tick(){if(busy||![NSThread isMainThread])return;busy=true;
   @autoreleasepool {try {
+    auto t=now();
+    bool scrolling=isScrolling(t);
     if(enabled){if(!table()||!root()){if(original)detach();for(NSWindow* w in [NSApp windows])if(findView([w contentView]))break;}
-      if(table()&&root()&&!editing){if(!own&&now()>=nextScan)addColumn();
+      if(table()&&root()&&!editing){if(!own&&t>=nextScan)addColumn();
         if(own&&[table() window]&&![table() isHiddenOrHasHiddenAncestor]){
           saveLayout();NSRange visible=[table() rowsInRect:[table() visibleRect]];NSInteger count=[table() numberOfRows];
-          if(!NSEqualRanges(visible,observedRange)||count!=observedRows)nextScan=0;
-          if(now()>=nextScan){scan();observedRange=visible;observedRows=count;nextScan=now()+1000;}dataTick();
+          bool rangeChanged=!NSEqualRanges(visible,observedRange);
+          bool countChanged=count!=observedRows;
+          if(observedRange.location!=NSNotFound&&rangeChanged&&!countChanged&&!rowsDirty){
+            scrollingUntil=t+scrollCooldownMs;scrolling=true;postScrollScanPending=true;
+          }
+          bool needScan=rowsDirty||rangeChanged||countChanged;
+          if(scrolling){
+            if(needScan){scan(true,false);observedRange=visible;observedRows=count;nextScan=t+1000;}
+            dataTick(true);
+          }else{
+            if(needScan||postScrollScanPending){scan(false,false);observedRange=visible;observedRows=count;nextScan=t+1000;}
+            else if(t>=nextScan){scan(false,true);observedRange=visible;observedRows=count;nextScan=t+1000;}
+            dataTick(false);
+          }
           if(previewSeek.pending()){
             auto row=rows.find(seekRow);
             auto path=row!=rows.end()&&[table() isRowSelected:seekRow]?row->second:std::string{};
-            previewSeek.tick(root(),path,now());
+            previewSeek.tick(root(),path,t);
           }}}}
-    static uint64_t report=0;if(now()-report>=300){report=now();status();}
+    static uint64_t report=0;if(!scrolling&&t-report>=300){report=t;status();}
   }catch(const std::exception& e){error=e.what();stopSource();}}
   busy=false;
 }
 bool command(int cmd,int){if(cmd==toggle.accel.cmd){enabled=!enabled;if(!enabled)detach();SetExtState(section,"enabled",enabled?"1":"0",true);mwt::actions::refreshToggle();status();return true;}
   if(cmd==colorAction.accel.cmd){mwt::colorui::show(host.hwnd_main,colors,[](int selected)->uint32_t {NSColor* c=[(selected?[NSColor selectedControlTextColor]:[NSColor systemTealColor]) colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];CGFloat r=0,g=0,b=0,a=0;[c getRed:&r green:&g blue:&b alpha:&a];return (uint32_t(r*255)<<16)|(uint32_t(g*255)<<8)|uint32_t(b*255);});return true;}
   if(cmd==resetColorAction.accel.cmd){mwt::colorui::close();colors.resetSaved();return true;}
-  if(cmd==refresh.accel.cmd){previewSeek.cancel();stopSource();readers.retain({});rows.clear();cache.clear();clearImages();nextScan=0;return true;}return false;}
+  if(cmd==refresh.accel.cmd){previewSeek.cancel();stopSource();releaseCanceledJobs(readers.retain({}));rows.clear();rowPathCache.clear();cache.clear();clearImages();rowsDirty=true;postScrollScanPending=false;nextScan=0;return true;}return false;}
 int toggled(int cmd){return mwt::actions::isToggle(cmd)?int(enabled):-1;}
 template<class T>bool load(T& f,const char* name){f=reinterpret_cast<T>(host.GetFunc(name));return f!=nullptr;}
 }
-namespace meplus::waveform_thumbnails {
-void unload(){
+static int waveformEntry(REAPER_PLUGIN_HINSTANCE,reaper_plugin_info_t* rec){
   using namespace mac;
-  mwt::colorui::close();
-  host.Register("-accelerator",&mwt::colorui::accelerator);
-  host.Register("-timer",(void*)tick);
-  readers.stop();detach();clearImages();
-  host.Register("-hookcommand",(void*)command);
-  host.Register("-toggleaction",(void*)toggled);
-  mwt::actions::unregisterActions(host);
-  [[NSNotificationCenter defaultCenter] removeObserver:observer];[observer release];observer=nil;
-  [roots release];roots=nil;[tables release];tables=nil;host={};
-}
-bool load(REAPER_PLUGIN_HINSTANCE,reaper_plugin_info_t& info){
-  using namespace mac;
-  host=info;
-  if(!mac::load(GetExtState,"GetExtState")||!mac::load(SetExtState,"SetExtState")||!mac::load(GetToggleState,"GetToggleCommandStateEx")||!mac::load(IsMediaExtension,"IsMediaExtension")||!mac::load(PeakName,"GetPeakFileNameEx")||!mac::load(ClearPeakCache,"ClearPeakCache")||!mac::load(CreateSource,"PCM_Source_CreateFromFileEx")||!mac::load(DestroySource,"PCM_Source_Destroy")||!mac::load(SourceLength,"GetMediaSourceLength")||!mac::load(Channels,"GetMediaSourceNumChannels")||!mac::load(BuildPeaks,"PCM_Source_BuildPeaks")||!mac::load(GetPeaks,"PCM_Source_GetPeaks")){host={};return false;}
-  try{readers.start();}catch(...){host={};return false;}
+  if(!rec){if(host.Register){mwt::colorui::close();host.Register("-accelerator",&mwt::colorui::accelerator);host.Register("-timer",(void*)tick);readers.stop();detach();clearImages();host.Register("-hookcommand",(void*)command);host.Register("-toggleaction",(void*)toggled);mwt::actions::unregisterActions(host);}
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];[observer release];observer=nil;[roots release];roots=nil;[tables release];tables=nil;return 0;}
+  if(rec->caller_version!=REAPER_PLUGIN_VERSION)return 0;host=*rec;
+  if(!load(GetExtState,"GetExtState")||!load(SetExtState,"SetExtState")||!load(GetToggleState,"GetToggleCommandStateEx")||!load(IsMediaExtension,"IsMediaExtension")||!load(PeakName,"GetPeakFileNameEx")||!load(ClearPeakCache,"ClearPeakCache")||!load(CreateSource,"PCM_Source_CreateFromFileEx")||!load(DestroySource,"PCM_Source_Destroy")||!load(SourceLength,"GetMediaSourceLength")||!load(Channels,"GetMediaSourceNumChannels")||!load(BuildPeaks,"PCM_Source_BuildPeaks")||!load(GetPeaks,"PCM_Source_GetPeaks"))return 0;
+  load(SampleRate,"GetMediaSourceSampleRate");
+  readers.setSourceDestroyer(DestroySource);
+  const char* (*getResourcePath)()=nullptr;
+  if(load(getResourcePath,"GetResourcePath")){
+    const char* resource=getResourcePath();
+    if(resource&&*resource){
+      auto cacheDir=std::filesystem::u8path(resource)/"UserPlugins"/"ME+"/"MediaWaveThumbnailsCache"/"v2";
+      int (*recursiveCreateDirectory)(const char*,size_t)=nullptr;
+      if(load(recursiveCreateDirectory,"RecursiveCreateDirectory")){
+        recursiveCreateDirectory(cacheDir.u8string().c_str(),0);
+      }else{
+        std::error_code ec;
+        std::filesystem::create_directories(cacheDir,ec);
+      }
+      readers.setCacheDirectory(std::move(cacheDir));
+    }
+  }
   roots=[[NSHashTable weakObjectsHashTable] retain];tables=[[NSHashTable weakObjectsHashTable] retain];observer=[[MWTLayoutObserver alloc] init];
   enabled=std::string(GetExtState(section,"enabled"))!="0";
   colors.get=GetExtState;colors.set=SetExtState;colors.load();colors.changed=[] {clearImages();if(table())[table() setNeedsDisplay:YES];};
   const char* order=GetExtState(section,"mac_wave_order");if(order&&*order)savedOrder=std::clamp(std::atoi(order),0,1024);
   const char* width=GetExtState(section,"mac_wave_width");if(width&&*width)savedWidth=std::clamp(std::atof(width),24.0,4096.0);
+  try{readers.start();}catch(...){return 0;}
   mwt::actions::registerActions(host,command,toggle,refresh,colorAction,resetColorAction);
   host.Register("accelerator",&mwt::colorui::accelerator);
-  host.Register("hookcommand",(void*)command);host.Register("toggleaction",(void*)toggled);host.Register("timer",(void*)tick);status();return true;
+  host.Register("hookcommand",(void*)command);host.Register("toggleaction",(void*)toggled);host.Register("timer",(void*)tick);status();return 1;
 }
-} // namespace meplus::waveform_thumbnails
+namespace meplus::waveform_thumbnails {
+bool load(REAPER_PLUGIN_HINSTANCE instance, reaper_plugin_info_t& info) {
+    return waveformEntry(instance, &info) != 0;
+}
+void unload() {
+    waveformEntry(nullptr, nullptr);
+}
+}

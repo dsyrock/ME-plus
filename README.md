@@ -18,6 +18,8 @@ ME+ 是为 REAPER 媒体浏览器（Media Explorer）添加额外功能的扩展
 
 使用 `ME+: Toggle waveform thumbnails` 开关波形列，或用 `ME+: Customize waveform colors...` 调整普通和选中状态的波形颜色。
 
+波形通过后台线程生成，并预先准备列表中的素材，减少滚动时的空白。缩略图缓存在资源目录的 `UserPlugins/ME+/MediaWaveThumbnailsCache`，可在重启后继续使用。
+
 ### 可拖拽音频区段
 
 选择一个音频文件，功能会按音量和静音间隔检测有声区段，便于把长文件中的单个声音直接拖入工程。
@@ -35,6 +37,12 @@ Windows 和 macOS 上如果读不到当前缩放范围，区段框会按整段�
 在 Windows x64 的 REAPER 7.82 和 7.86 中，为达到 50 MiB 的媒体数据库自动缓存文件记录和排序索引，加快再次打开大型素材库及全库排序。缓存可跨 REAPER 重启复用，数据库更新或缓存失效时会自动重新建立。
 
 使用 `ME+: Toggle native library cache` 开关功能。缓存保存在 REAPER 资源目录的 `UserPlugins/ME+/MEPlusNativeCache`，首次写入时自动创建目录。小型数据库继续使用 REAPER 原生加载流程。
+
+### 搜索结果历史
+
+在 Windows 上自动记录媒体浏览器的搜索结果。切换文件夹或数据库后，运行 `ME+: Return to previous search result`，可恢复搜索词、滚动位置和多选文件。
+
+使用 `ME+: Save current search result snapshot` 保存可跨重启使用的快照，通过 `ME+: Show saved search results and history...` 选择历史或快照。自动记录可用 `ME+: Toggle auto-save search history` 开关。
 
 ## 构建
 

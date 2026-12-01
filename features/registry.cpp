@@ -3,6 +3,10 @@
 namespace meplus {
 
 #ifdef _WIN32
+namespace search_result {
+bool load(REAPER_PLUGIN_HINSTANCE instance, reaper_plugin_info_t& host);
+void unload();
+}
 namespace native_library_cache {
 bool load(REAPER_PLUGIN_HINSTANCE instance, reaper_plugin_info_t& host);
 void unload();
@@ -24,6 +28,7 @@ const std::initializer_list<Feature> features = {
     {waveform_thumbnails::load, waveform_thumbnails::unload},
 #ifdef _WIN32
     {native_library_cache::load, native_library_cache::unload},
+    {search_result::load, search_result::unload},
 #endif
 };
 

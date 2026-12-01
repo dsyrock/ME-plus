@@ -115,9 +115,7 @@ public:
         : target(destination), temporary(destination)
     {
         temporary += L".tmp-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
-        std::error_code error;
-        std::filesystem::create_directories(target.parent_path(), error);
-        if (!error) file.open(temporary, std::ios::binary | std::ios::trunc);
+        file.open(temporary, std::ios::binary | std::ios::trunc);
     }
 
     ~AtomicOutput()

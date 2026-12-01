@@ -18,11 +18,11 @@ cmake --install incoming/native-library-cache/build/current --config Release --p
 
 ## 缓存行为
 
-首次打开由 REAPER 解析原库。扩展将已解析的路径、属性、标签、自定义字段和扫描根目录分块写入资源目录下的 `UserPlugins/MEPlusNativeCache`。每个库的子目录由源文件的规范路径生成，同名库各自保存 `records.snapshot`。之后命中快照时，扩展用原生分配器重建记录，再交回给原生列表。数据块使用 Windows XPRESS 压缩和 SHA-256 校验。文件身份、大小或修改时间变化，以及快照损坏时，扩展回到原生加载并重建对应的缓存。
+首次打开由 REAPER 解析原库。扩展将已解析的路径、属性、标签、自定义字段和扫描根目录分块写入资源目录下的 `UserPlugins/ME+/MEPlusNativeCache`，首次写入时由 REAPER 创建目录。每个库的子目录由源文件的规范路径生成，同名库各自保存 `records.snapshot`。之后命中快照时，扩展用原生分配器重建记录，再交回给原生列表。数据块使用 Windows XPRESS 压缩和 SHA-256 校验。文件身份、大小或修改时间变化，以及快照损坏时，扩展回到原生加载并重建对应的缓存。
 
 符合条件的全库排序按排序设置保存在对应库的子目录。当前支持文件名和本机已验证的第 13 号排序列。应用索引前，扩展会核对数据库身份、排序设置和完整输入顺序。筛选结果和其他排序继续走原生逻辑。
 
-7.82 使用原有缓存目录。它会校验早期版本在资源目录根部生成的 `MEPlusNativeCache/06.snapshot` 和 `06.order`，匹配当前数据库和排序设置的文件可以直接命中并迁到新目录。7.86 使用 `UserPlugins/MEPlusNativeCache/7.86`，首次打开大库时会建立自己的缓存。
+7.82 在统一缓存目录下直接使用各媒体库的子目录。它会校验早期版本在资源目录根部生成的 `MEPlusNativeCache/06.snapshot` 和 `06.order`，匹配当前数据库和排序设置的文件可以直接命中并迁到新目录。7.86 使用 `UserPlugins/ME+/MEPlusNativeCache/7.86`。
 
 切离大库后，文件记录和元数据由 REAPER 正常释放。磁盘文件可跨 REAPER 重启复用。测试的 1,356,223 条记录及一种排序占用约 47.2 MiB 磁盘空间，运行期间保留最后命中的一份排序索引。
 

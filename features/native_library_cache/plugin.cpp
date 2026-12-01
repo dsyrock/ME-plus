@@ -71,6 +71,7 @@ using Compare = int(*)(const void*, const void*);
 using Sort = void(*)(void*, std::size_t, std::size_t, Compare);
 using SetState = void(*)(const char*, const char*, const char*, bool);
 using RefreshToolbar = void(*)(int, int);
+using CreateDirectoryRecursive = int(*)(const char*, std::size_t);
 
 using media_cache::Buffer;
 using media_cache::FileStamp;
@@ -117,6 +118,7 @@ reaper_plugin_info_t host{};
 std::filesystem::path cacheDirectory, legacyDirectory, legacySource;
 SetState setState = nullptr;
 RefreshToolbar refreshToolbar = nullptr;
+CreateDirectoryRecursive createDirectoryRecursive = nullptr;
 gaccel_register_t mainAction{};
 custom_action_register_t explorerAction{explorerSection, explorerActionName, actionLabel, nullptr};
 int explorerCommandId = 0;
@@ -223,11 +225,17 @@ bool identifyLibrary(const char* path, Load& load)
     return true;
 }
 
-void moveLegacy(const std::filesystem::path& from, const std::filesystem::path& to)
+bool ensureCacheDirectory(const std::filesystem::path& directory)
 {
     std::error_code error;
-    std::filesystem::create_directories(to.parent_path(), error);
-    if (!error && MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    return std::filesystem::is_directory(directory, error)
+        || createDirectoryRecursive(directory.u8string().c_str(), 0) > 0;
+}
+
+void moveLegacy(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    if (ensureCacheDirectory(to.parent_path())
+        && MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         ++migrations;
     }
 }
@@ -357,7 +365,8 @@ bool parseHook(const char* path, void* records, void* roots)
     if (load.parsed && enabled && !load.reentered) {
         const auto writing = Clock::now();
         try {
-            if (media_cache::writeSnapshot(snapshotPath, stamp, nativeRecords, nativeRoots)) ++snapshotWrites;
+            if (ensureCacheDirectory(load.directory)
+                && media_cache::writeSnapshot(snapshotPath, stamp, nativeRecords, nativeRoots)) ++snapshotWrites;
         } catch (const std::bad_alloc&) {
             // The native result already belongs to REAPER.
         }
@@ -394,7 +403,9 @@ void rememberOrder(const Load& load, std::size_t count, const SortSettings& sett
             next.ordinals.push_back(source->second);
         }
         cache = std::move(next);
-        media_cache::writeOrder(getOrderPath(load, settings), load.stamp, settings, cache.ordinals);
+        if (ensureCacheDirectory(load.directory)) {
+            media_cache::writeOrder(getOrderPath(load, settings), load.stamp, settings, cache.ordinals);
+        }
     } catch (const std::bad_alloc&) {
         // Native sorting is already complete.
     }
@@ -681,7 +692,8 @@ static int nativeCacheEntry(
         const auto getState = reinterpret_cast<const char*(*)(const char*, const char*)>(info->GetFunc("GetExtState"));
         setState = reinterpret_cast<SetState>(info->GetFunc("SetExtState"));
         refreshToolbar = reinterpret_cast<RefreshToolbar>(info->GetFunc("RefreshToolbar2"));
-        if (!getResource || !getVersion || !getState || !setState) return 0;
+        createDirectoryRecursive = reinterpret_cast<CreateDirectoryRecursive>(info->GetFunc("RecursiveCreateDirectory"));
+        if (!getResource || !getVersion || !getState || !setState || !createDirectoryRecursive) return 0;
         const auto* version = getVersion();
         for (const auto& candidate : profiles) {
             if (std::strcmp(version, candidate.version) == 0) {
@@ -693,7 +705,7 @@ static int nativeCacheEntry(
         const auto resource = utf8ToWide(getResource());
         if (resource.empty()) return 0;
         const std::filesystem::path root(resource);
-        cacheDirectory = root / L"UserPlugins" / L"MEPlusNativeCache";
+        cacheDirectory = root / L"UserPlugins" / L"ME+" / L"MEPlusNativeCache";
         if (*profile->cacheFolder) {
             cacheDirectory /= profile->cacheFolder;
         } else {

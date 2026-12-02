@@ -38,12 +38,33 @@ class ThumbnailDiskCache {
   mutable std::mutex mutex;
   std::filesystem::path filePath;
   std::unordered_map<std::string, Entry> index;
+  // Optional unique-filename -> full-path index (empty value means ambiguous).
+  // Used for zero-I/O paint-time hydration in database/search views.
+  std::unordered_map<std::string, std::string> uniqueNames;
   std::vector<DirtyItem> dirty;
   std::thread loader;
   std::atomic<bool> loadStop{false};
   std::atomic<bool> loaded{false};
   size_t totalRecordsOnDisk = 0;
   std::chrono::steady_clock::time_point lastFlush = std::chrono::steady_clock::now();
+
+  static std::string baseNameLower(const std::string& utf8Path) {
+    auto pos = utf8Path.find_last_of("/\\");
+    std::string name = (pos == std::string::npos) ? utf8Path : utf8Path.substr(pos + 1);
+    for (char& c : name) {
+      if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    return name;
+  }
+  static void registerUniqueName(std::unordered_map<std::string, std::string>& names,
+                                 const std::string& fullKey) {
+    auto base = baseNameLower(fullKey);
+    if (base.empty()) return;
+    auto [it, inserted] = names.try_emplace(std::move(base), fullKey);
+    if (!inserted && !it->second.empty() && it->second != fullKey) {
+      it->second.clear(); // mark ambiguous
+    }
+  }
 
   static bool encode(const PeakData& data, std::array<int16_t, peakBins * 2>& out) {
     for (int i = 0; i < peakBins; ++i) {
@@ -79,6 +100,7 @@ class ThumbnailDiskCache {
 
   void loadFile(std::filesystem::path path) {
     std::unordered_map<std::string, Entry> map;
+    std::unordered_map<std::string, std::string> names;
     size_t count = 0;
     std::ifstream in(path, std::ios::binary);
     if (in) {
@@ -94,14 +116,19 @@ class ThumbnailDiskCache {
         ++count;
         if (map.size() < maxEntries || map.find(key) != map.end()) {
           map[key] = Entry{{hdr.size, hdr.time}, hdr.samples};
+          registerUniqueName(names, key);
         }
       }
     }
     if (loadStop.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(mutex);
     // Preserve any entries generated while the background load was running.
-    for (auto& [k, v] : index) map[k] = v;
+    for (auto& [k, v] : index) {
+      map[k] = v;
+      registerUniqueName(names, k);
+    }
     index.swap(map);
+    uniqueNames.swap(names);
     totalRecordsOnDisk += count;
     loaded.store(true, std::memory_order_release);
   }
@@ -161,6 +188,7 @@ public:
     std::lock_guard<std::mutex> lock(mutex);
     filePath = directory.empty() ? std::filesystem::path{} : (std::move(directory) / "cache.bin");
     index.clear();
+    uniqueNames.clear();
     dirty.clear();
     totalRecordsOnDisk = 0;
     loaded.store(false, std::memory_order_release);
@@ -193,6 +221,47 @@ public:
     return decode(copy.samples, data);
   }
 
+  // Zero-stat paint-time lookup by normalized full path.
+  bool lookupByPath(const std::wstring& source, FileStamp& outStamp, PeakData& data) const {
+    if (source.empty()) return false;
+    auto key = keyFromWide(source);
+    Entry copy{};
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (filePath.empty()) return false;
+      auto it = index.find(key);
+      if (it == index.end()) return false;
+      copy = it->second;
+    }
+    if (!decode(copy.samples, data)) return false;
+    outStamp = copy.stamp;
+    return true;
+  }
+
+  // Zero-stat paint-time lookup by unique filename (for database/search views).
+  bool lookupByFilename(const std::wstring& filename, std::string& outFullKeyUtf8,
+                        FileStamp& outStamp, PeakData& data) const {
+    if (filename.empty()) return false;
+    auto base = baseNameLower(keyFromWide(filename));
+    if (base.empty()) return false;
+    Entry copy{};
+    std::string fullKey;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (filePath.empty()) return false;
+      auto nameIt = uniqueNames.find(base);
+      if (nameIt == uniqueNames.end() || nameIt->second.empty()) return false;
+      auto it = index.find(nameIt->second);
+      if (it == index.end()) return false;
+      fullKey = nameIt->second;
+      copy = it->second;
+    }
+    if (!decode(copy.samples, data)) return false;
+    outFullKeyUtf8 = std::move(fullKey);
+    outStamp = copy.stamp;
+    return true;
+  }
+
   // Record in memory immediately and stage for batched disk append.
   void put(const std::wstring& source, const FileStamp& stamp, const PeakData& data) {
     if (source.empty() || source.size() > 32767) return;
@@ -204,6 +273,7 @@ public:
     if (filePath.empty()) return;
     if (index.size() < maxEntries || index.find(key) != index.end()) {
       index[key] = entry;
+      registerUniqueName(uniqueNames, key);
       dirty.push_back({std::move(key), entry});
     }
   }

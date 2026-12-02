@@ -60,7 +60,7 @@ mwt::PeakReaderPool readers;
 mwt::FastSourceDecoder fastDecoder;
 mwt::PreviewSeek previewSeek;
 int seekRow=-1;
-struct Wave {mwt::FileStamp stamp;mwt::PeakData data;int state=0;bool loading=false,diskChecked=false,tried=false,fastTried=false,published=false,changed=false;uint64_t revision=0,ticket=0;};
+struct Wave {mwt::FileStamp stamp;mwt::PeakData data;int state=0;bool loading=false,diskChecked=false,tried=false,fastTried=false,published=false,changed=false,stampVerified=true;uint64_t revision=0,ticket=0;};
 std::map<std::string,Wave> cache;
 std::map<NSInteger,std::string> rows;
 std::map<NSInteger,std::string> rowPathCache;
@@ -94,7 +94,7 @@ uint64_t now(){return std::chrono::duration_cast<std::chrono::milliseconds>(std:
 NSTableView* table(){return (NSTableView*)[tables anyObject];}
 HWND root(){return (HWND)[roots anyObject];}
 std::string text(HWND h){std::array<char,32768> b{};GetWindowText(h,b.data(),int(b.size()));return b.data();}
-std::string item(int row,int sub){std::array<char,32768> b{};ListView_GetItemText((HWND)table(),row,sub,b.data(),int(b.size()));return b.data();}
+std::string item(int row,int sub){std::array<char,2048> b{};ListView_GetItemText((HWND)table(),row,sub,b.data(),int(b.size()));return b.data();}
 std::string quote(const std::string& s){std::string out="\"";for(unsigned char c:s){if(c=='"'||c=='\\')out+='\\';if(c>=32)out+=char(c);}return out+'"';}
 void status(){std::ostringstream s;int ready=0;for(const auto& r:rows)if(cache.at(r.second).state==1)++ready;
   s<<"{\"platform\":\"macos\",\"version\":"<<quote(version)<<",\"experimental\":false,\"enabled\":"<<(enabled?"true":"false")
@@ -247,7 +247,7 @@ void scan(bool scrolling,bool revalidate){
       auto cached=rowPathCache.find(row);
       if(cached!=rowPathCache.end()){
         auto w=cache.find(cached->second);
-        if(w!=cache.end()){next.emplace(row,cached->second);stamps[row]=w->second.stamp;continue;}
+        if(w!=cache.end()&&(scrolling||w->second.stampVerified)){next.emplace(row,cached->second);stamps[row]=w->second.stamp;continue;}
       }
     }
     mwt::FileStamp st{};
@@ -277,6 +277,7 @@ void scan(bool scrolling,bool revalidate){
     auto stamp=stamps.at(row);
     auto [entry,inserted]=cache.try_emplace(path);
     if(inserted||!(entry->second.stamp==stamp)){if(sourcePath==path)stopSource();entry->second=Wave{};entry->second.stamp=stamp;entry->second.revision=++revision;entry->second.changed=!inserted;}
+    else if(!scrolling){entry->second.stampVerified=true;}
   }
   std::vector<NSInteger> justRevealed;
   for(const auto& [row,path]:next){
@@ -369,8 +370,67 @@ void dataTick(bool scrolling){
   }
   for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state==1&&!wave.published){wave.published=true;invalidateCell(row.first);}}
 }
+Wave* hydrateWaveForPaint(NSInteger row){
+  auto r=rows.find(row);
+  if(r!=rows.end()){auto it=cache.find(r->second);return it!=cache.end()?&it->second:nullptr;}
+  if(row<0||!root())return nullptr;
+  if(currentDirectory.empty())currentDirectory=text(GetDlgItem(root(),1002));
+  std::string name=item(int(row),0),ext=item(int(row),3);
+  if(name.empty()||name=="..")return nullptr;
+  if(!ext.empty()&&ext[0]=='.')ext.erase(0,1);
+  std::vector<std::string> names{name};
+  if(!ext.empty()&&ext.find_first_of("/\\ <>|")==std::string::npos)names.push_back(name+"."+ext);
+  std::vector<std::string> mediaNames,fullCandidates;
+  std::filesystem::path dirPath(currentDirectory);
+  bool hasAbsDir=dirPath.is_absolute();
+  for(const auto& value:names){
+    std::filesystem::path p(value);
+    std::string suffix=p.extension().string();
+    if(suffix.empty()||!mwt::waveformExtension(suffix))continue;
+    mediaNames.push_back(value);
+    if(p.is_absolute())fullCandidates.push_back(p.lexically_normal().string());
+    else if(hasAbsDir)fullCandidates.push_back((dirPath/p).lexically_normal().string());
+  }
+  if(mediaNames.empty())return nullptr;
+  for(const auto& full:fullCandidates){
+    auto it=cache.find(full);
+    if(it!=cache.end()){
+      rows[row]=full;rowPathCache[row]=full;
+      if(it->second.state==1)it->second.published=true;
+      return &it->second;
+    }
+  }
+  if(readers.diskEnabled()){
+    for(const auto& full:fullCandidates){
+      mwt::FileStamp st{};mwt::PeakData data;
+      if(readers.lookupThumbnailByPath(mwt::pathWide(full),st,data)){
+        auto [entry,inserted]=cache.try_emplace(full);
+        auto& wave=entry->second;
+        if(inserted||wave.state!=1){wave.stamp=st;wave.data=data;wave.revision=++revision;wave.state=1;wave.diskChecked=true;wave.stampVerified=false;}
+        wave.published=true;rows[row]=full;rowPathCache[row]=full;postScrollScanPending=true;
+        return &wave;
+      }
+    }
+    if(fullCandidates.empty()){
+      for(const auto& value:mediaNames){
+        std::string matchedKey;mwt::FileStamp st{};mwt::PeakData data;
+        if(readers.lookupThumbnailByFilename(mwt::pathWide(value),matchedKey,st,data)&&!matchedKey.empty()){
+          auto [entry,inserted]=cache.try_emplace(matchedKey);
+          auto& wave=entry->second;
+          if(inserted||wave.state!=1){wave.stamp=st;wave.data=data;wave.revision=++revision;wave.state=1;wave.diskChecked=true;wave.stampVerified=false;}
+          wave.published=true;rows[row]=matchedKey;rowPathCache[row]=matchedKey;postScrollScanPending=true;
+          return &wave;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
 void draw(NSRect frame,NSTableView* t,NSInteger row){
-  if(t!=table()||row<0)return;auto r=rows.find(row);if(r==rows.end())return;auto& wave=cache.at(r->second);if(wave.state!=1||!wave.published)return;
+  if(t!=table()||row<0)return;
+  Wave* wavePtr=hydrateWaveForPaint(row);
+  if(!wavePtr||wavePtr->state!=1||!wavePtr->published)return;
+  auto& wave=*wavePtr;
   frame=NSInsetRect(frame,6,3);if(frame.size.width<=0||frame.size.height<=0)return;
   double scale=t.window.backingScaleFactor;if(scale<=0)scale=1;
   int width=int(std::ceil(frame.size.width*scale)),height=int(std::ceil(frame.size.height*scale));

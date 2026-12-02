@@ -116,6 +116,13 @@ public:
   bool lookupThumbnail(const std::wstring& path, const FileStamp& stamp, PeakData& data) const {
     return disk.lookup(path, stamp, data);
   }
+  bool lookupThumbnailByPath(const std::wstring& path, FileStamp& outStamp, PeakData& data) const {
+    return disk.lookupByPath(path, outStamp, data);
+  }
+  bool lookupThumbnailByFilename(const std::wstring& filename, std::string& outFullKeyUtf8,
+                                 FileStamp& outStamp, PeakData& data) const {
+    return disk.lookupByFilename(filename, outFullKeyUtf8, outStamp, data);
+  }
   void saveThumbnail(const std::wstring& path, const FileStamp& stamp, const PeakData& data) {
     if (!disk.enabled()) return;
     disk.put(path, stamp, data);

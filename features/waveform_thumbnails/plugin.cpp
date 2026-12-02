@@ -131,7 +131,7 @@ struct Wave {
   uint64_t revision{};
   float peak{};
   bool sourceChanged{};
-  bool diskChecked{},directTried{},fastTried{},loading{},published{};
+  bool diskChecked{},directTried{},fastTried{},loading{},published{},stampVerified{true};
   uint64_t ticket{};
 };
 // Peak arrays live for the whole session. Only disposable render surfaces use
@@ -211,7 +211,7 @@ bool currentPeakFile(const std::wstring& path,const Wave& wave,bool& stale,std::
 // for each original cell instead of reading private row pointers.
 std::wstring textAt(int row,int subitem) {
   ++textQueries;
-  std::array<wchar_t,32768> buffer;
+  std::array<wchar_t,2048> buffer;
   buffer.front()=0;
   NMLVDISPINFOW n{};
   n.hdr={list,UINT_PTR(GetDlgCtrlID(list)),LVN_GETDISPINFOW};
@@ -533,6 +533,85 @@ bool blitWave(HDC target,const RECT& r,const Wave& wave,COLORREF fg,COLORREF bg)
   if(copied&&hit)++bitmapHits;
   return copied;
 }
+Wave* hydrateWaveForPaint(int row,bool& isMediaAudio) {
+  isMediaAudio=false;
+  auto rowIt=rowWaves.find(row);
+  if(rowIt!=rowWaves.end())return rowIt->second;
+  if(row<0||!IsWindow(explorer))return nullptr;
+  if(currentDirectory.empty())currentDirectory=windowText(GetDlgItem(explorer,1002));
+  std::wstring name=textAt(row,0),ext=textAt(row,3);
+  if(name.empty()||name==L"..")return nullptr;
+  if(!ext.empty()&&ext.front()==L'.')ext.erase(0,1);
+  std::vector<std::wstring> names{name};
+  if(!ext.empty()&&ext.find_first_of(L"\\/: *?<>|")==std::wstring::npos)names.push_back(name+L"."+ext);
+  std::vector<std::wstring> mediaNames;
+  std::vector<std::wstring> fullCandidates;
+  std::filesystem::path dirPath(currentDirectory);
+  const bool hasAbsDir=dirPath.is_absolute();
+  for(const auto& n:names) {
+    auto suffix=std::filesystem::path(n).extension().wstring();
+    if(suffix.empty()||!mwt::waveformExtension(utf8(suffix)))continue;
+    isMediaAudio=true;
+    mediaNames.push_back(n);
+    std::filesystem::path candidate(n);
+    if(candidate.is_absolute())fullCandidates.push_back(candidate.lexically_normal().wstring());
+    else if(hasAbsDir)fullCandidates.push_back((dirPath/candidate).lexically_normal().wstring());
+  }
+  if(!isMediaAudio)return nullptr;
+  auto attachFromCache=[&](const std::wstring& path)->Wave* {
+    auto it=cache.find(path);
+    if(it==cache.end())return nullptr;
+    rows[row]=path;
+    rowWaves[row]=&it->second;
+    if(it->second.state==1)markWavePublished(it->second);
+    return &it->second;
+  };
+  for(const auto& full:fullCandidates) {
+    if(Wave* hit=attachFromCache(full))return hit;
+  }
+  if(peakReaders.diskEnabled()) {
+    for(const auto& full:fullCandidates) {
+      Stamp cachedStamp{};
+      mwt::PeakData cachedData;
+      if(peakReaders.lookupThumbnailByPath(full,cachedStamp,cachedData)) {
+        auto [entry,inserted]=cache.try_emplace(full);
+        auto& wave=entry->second;
+        if(inserted||wave.state!=1) {
+          wave.stamp=cachedStamp;wave.high=cachedData.high;wave.low=cachedData.low;wave.peak=cachedData.peak;
+          wave.revision=++waveRevision;wave.state=1;wave.diskChecked=true;wave.stampVerified=false;
+          ++builds;++diskPeakHits;
+        }
+        markWavePublished(wave);
+        rows[row]=full;rowWaves[row]=&wave;
+        postScrollScanPending=true;
+        return &wave;
+      }
+    }
+    if(fullCandidates.empty()) {
+      for(const auto& n:mediaNames) {
+        std::string matchedKeyUtf8;
+        Stamp cachedStamp{};
+        mwt::PeakData cachedData;
+        if(peakReaders.lookupThumbnailByFilename(n,matchedKeyUtf8,cachedStamp,cachedData)) {
+          std::wstring full=wide(matchedKeyUtf8.c_str());
+          if(full.empty())continue;
+          auto [entry,inserted]=cache.try_emplace(full);
+          auto& wave=entry->second;
+          if(inserted||wave.state!=1) {
+            wave.stamp=cachedStamp;wave.high=cachedData.high;wave.low=cachedData.low;wave.peak=cachedData.peak;
+            wave.revision=++waveRevision;wave.state=1;wave.diskChecked=true;wave.stampVerified=false;
+            ++builds;++diskPeakHits;
+          }
+          markWavePublished(wave);
+          rows[row]=full;rowWaves[row]=&wave;
+          postScrollScanPending=true;
+          return &wave;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
 void paintWaveCell(HDC dc,int row,const RECT& bounds) {
   mwt::CpuScope measure(paintCost);
   mwt::DcState state(dc);
@@ -546,16 +625,16 @@ void paintWaveCell(HDC dc,int row,const RECT& bounds) {
   COLORREF oldBrush=SetDCBrushColor(dc,bg);
   FillRect(dc,&r,reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
   SetDCBrushColor(dc,oldBrush);
-  auto rowIt=rowWaves.find(row);if(rowIt==rowWaves.end())return;
-  auto& wave=*rowIt->second;
+  bool isMediaAudio=false;
+  Wave* wavePtr=hydrateWaveForPaint(row,isMediaAudio);
   r.left+=6;r.right-=6;r.top+=3;r.bottom-=3;
   if(r.right<=r.left||r.bottom<=r.top)return;
   COLORREF color=mwt::colorui::native(colors.resolve(selected?1:0,defaultColor(selected)));
-  if(wave.state==1&&wave.published) {
+  if(wavePtr&&wavePtr->state==1&&wavePtr->published) {
     if(firstDrawReady<0)firstDrawReady=publishedRows();
-    if(!blitWave(dc,r,wave,color,bg))drawEnvelope(dc,r,wave,color);
+    if(!blitWave(dc,r,*wavePtr,color,bg))drawEnvelope(dc,r,*wavePtr,color);
     ++draws;
-  }else if(wave.state==0) {
+  }else if((wavePtr&&wavePtr->state==0)||(!wavePtr&&isMediaAudio)) {
     HGDIOBJ oldPen=SelectObject(dc,GetStockObject(DC_PEN));
     COLORREF oldPenColor=SetDCPenColor(dc,color);
     int mid=(r.top+r.bottom)/2;
@@ -875,9 +954,12 @@ void scanRows(bool scrolling) {
     if(!dataReset){
       auto prior=rows.find(row);
       if(prior!=rows.end()){
-        next.emplace(*prior);
-        stamps[row]=cache.at(prior->second).stamp;
-        continue;
+        auto& priorWave=cache.at(prior->second);
+        if(scrolling||priorWave.stampVerified){
+          next.emplace(*prior);
+          stamps[row]=priorWave.stamp;
+          continue;
+        }
       }
     }
     auto path=resolveFile(row,&value);
@@ -928,6 +1010,8 @@ void scanRows(bool scrolling) {
       entry->second.sourceChanged=!inserted;
       entry->second.diskChecked=skipDiskOnce.erase(path)!=0;
       pipelinePending=true;statusDirty=true;
+    }else if(!scrolling) {
+      entry->second.stampVerified=true;
     }
   }
   bool changed=observedTop!=top||dataReset;

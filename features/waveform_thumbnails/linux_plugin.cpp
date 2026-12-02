@@ -48,7 +48,7 @@ struct Wave {
   mwt::FileStamp stamp;
   mwt::PeakData data;
   int state=0,attempts=0;
-  bool loading=false,diskChecked=false,tried=false,fastTried=false,published=false,changed=false;
+  bool loading=false,diskChecked=false,tried=false,fastTried=false,published=false,changed=false,stampVerified=true;
   uint64_t revision=0,ticket=0,retryAt=0;
 };
 std::map<std::string,Wave> cache;
@@ -83,7 +83,7 @@ uint64_t buildStart=0;
 
 uint64_t now(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 std::string text(HWND w){std::array<char,32768> b{};GetWindowText(w,b.data(),int(b.size()));return b.data();}
-std::string item(int row,int sub){std::array<char,32768> b{};ListView_GetItemText(list,row,sub,b.data(),int(b.size()));return b.data();}
+std::string item(int row,int sub){std::array<char,2048> b{};ListView_GetItemText(list,row,sub,b.data(),int(b.size()));return b.data();}
 std::string quote(const std::string& value){std::string out="\"";for(unsigned char c:value){if(c=='"'||c=='\\')out+='\\';if(c>=32)out+=char(c);}return out+'"';}
 void report(){
   if(!statusDirty)return;
@@ -182,16 +182,74 @@ void detach(){
   if(IsWindow(explorer)&&original&&(WNDPROC)GetWindowLong(explorer,GWL_WNDPROC)==parentProc)SetWindowLong(explorer,GWL_WNDPROC,(LONG_PTR)original);
   explorer=list=nullptr;original=nullptr;nextScan=0;observedTop=observedCount=-1;statusDirty=true;
 }
+Wave* hydrateWaveForPaint(int row){
+  auto r=rows.find(row);
+  if(r!=rows.end()){auto it=cache.find(r->second);return it!=cache.end()?&it->second:nullptr;}
+  if(row<0||!IsWindow(explorer))return nullptr;
+  if(directory.empty())directory=text(GetDlgItem(explorer,1002));
+  auto name=item(row,0),ext=item(row,3);
+  if(name.empty()||name=="..")return nullptr;
+  if(!ext.empty()&&ext[0]=='.')ext.erase(0,1);
+  std::vector<std::string> names{name};
+  if(!ext.empty()&&ext.find_first_of("/\\ <>|")==std::string::npos)names.push_back(name+"."+ext);
+  std::vector<std::string> mediaNames,fullCandidates;
+  std::filesystem::path dirPath(directory);
+  bool hasAbsDir=dirPath.is_absolute();
+  for(const auto& value:names){
+    std::filesystem::path p(value);
+    auto suffix=p.extension().string();
+    if(suffix.empty()||!mwt::waveformExtension(suffix))continue;
+    mediaNames.push_back(value);
+    if(p.is_absolute())fullCandidates.push_back(p.lexically_normal().string());
+    else if(hasAbsDir)fullCandidates.push_back((dirPath/p).lexically_normal().string());
+  }
+  if(mediaNames.empty())return nullptr;
+  for(const auto& full:fullCandidates){
+    auto it=cache.find(full);
+    if(it!=cache.end()){
+      rows[row]=full;rowPathCache[row]=full;
+      if(it->second.state==1)it->second.published=true;
+      return &it->second;
+    }
+  }
+  if(readers.diskEnabled()){
+    for(const auto& full:fullCandidates){
+      mwt::FileStamp st{};mwt::PeakData data;
+      if(readers.lookupThumbnailByPath(mwt::pathWide(full),st,data)){
+        auto [entry,inserted]=cache.try_emplace(full);
+        auto& wave=entry->second;
+        if(inserted||wave.state!=1){wave.stamp=st;wave.data=data;wave.revision=++revision;wave.state=1;wave.diskChecked=true;wave.stampVerified=false;}
+        wave.published=true;rows[row]=full;rowPathCache[row]=full;postScrollScanPending=true;
+        return &wave;
+      }
+    }
+    if(fullCandidates.empty()){
+      for(const auto& value:mediaNames){
+        std::string matchedKey;mwt::FileStamp st{};mwt::PeakData data;
+        if(readers.lookupThumbnailByFilename(mwt::pathWide(value),matchedKey,st,data)&&!matchedKey.empty()){
+          auto [entry,inserted]=cache.try_emplace(matchedKey);
+          auto& wave=entry->second;
+          if(inserted||wave.state!=1){wave.stamp=st;wave.data=data;wave.revision=++revision;wave.state=1;wave.diskChecked=true;wave.stampVerified=false;}
+          wave.published=true;rows[row]=matchedKey;rowPathCache[row]=matchedKey;postScrollScanPending=true;
+          return &wave;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
 void draw(NMLVCUSTOMDRAW* n){
   if(!n->nmcd.hdc||!ownsColumn())return;
-  auto r=rows.find(int(n->nmcd.dwItemSpec));if(r==rows.end())return;
-  const auto& wave=cache.at(r->second);if(wave.state!=1||!wave.published)return;
-  RECT cell{},client{};if(!ListView_GetSubItemRect(list,r->first,column,LVIR_BOUNDS,&cell))return;
+  int rowIndex=int(n->nmcd.dwItemSpec);
+  Wave* wavePtr=hydrateWaveForPaint(rowIndex);
+  if(!wavePtr||wavePtr->state!=1||!wavePtr->published)return;
+  const auto& wave=*wavePtr;
+  RECT cell{},client{};if(!ListView_GetSubItemRect(list,rowIndex,column,LVIR_BOUNDS,&cell))return;
   GetClientRect(list,&client);
   client.top=std::max(int(client.top),SWELL_GetListViewHeaderHeight(list));
   int left=cell.left+6,top=cell.top+3,width=cell.right-cell.left-12,height=cell.bottom-cell.top-6;
   if(width<=0||height<=0||uint64_t(width)*height>4ULL*1024*1024)return;
-  bool selected=ListView_GetItemState(list,r->first,LVIS_SELECTED)!=0;
+  bool selected=ListView_GetItemState(list,rowIndex,LVIS_SELECTED)!=0;
   COLORREF nativeDefault=selected?n->clrText:RGB(48,174,170);
   uint32_t fallback=(GetRValue(nativeDefault)<<16)|(GetGValue(nativeDefault)<<8)|GetBValue(nativeDefault);
   COLORREF color=mwt::colorui::native(colors.resolve(selected?1:0,fallback));
@@ -280,7 +338,7 @@ void scan(bool scrolling,bool revalidate){
       auto cached=rowPathCache.find(row);
       if(cached!=rowPathCache.end()){
         auto w=cache.find(cached->second);
-        if(w!=cache.end()){next.emplace(row,cached->second);stamps[row]=w->second.stamp;continue;}
+        if(w!=cache.end()&&(scrolling||w->second.stampVerified)){next.emplace(row,cached->second);stamps[row]=w->second.stamp;continue;}
       }
     }
     mwt::FileStamp st{};
@@ -310,6 +368,7 @@ void scan(bool scrolling,bool revalidate){
     auto stamp=stamps.at(row);
     auto [entry,inserted]=cache.try_emplace(path);auto& wave=entry->second;
     if(inserted||!(wave.stamp==stamp)){if(sourcePath==path)stopSource();wave=Wave{};wave.stamp=stamp;wave.revision=++revision;wave.changed=!inserted;}
+    else if(!scrolling){wave.stampVerified=true;}
   }
   std::vector<int> justRevealed;
   for(const auto& [row,path]:next){

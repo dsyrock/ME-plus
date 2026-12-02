@@ -285,6 +285,11 @@ void scan(bool scrolling,bool revalidate){
     if((prev==rows.end()||prev->second!=path)&&wave.state==1){wave.published=true;justRevealed.push_back(row);}
   }
   bool changed=rows!=next;rows=std::move(next);
+  if(rowPathCache.size()>1536){
+    NSInteger keepFirst=std::max<NSInteger>(0,first-512),keepLast=last+512;
+    rowPathCache.erase(rowPathCache.begin(),rowPathCache.lower_bound(keepFirst));
+    rowPathCache.erase(rowPathCache.lower_bound(keepLast),rowPathCache.end());
+  }
   if(dataReset){if(changed)[t setNeedsDisplay:YES];}
   else for(NSInteger r:justRevealed)invalidateCell(r);
   std::set<std::wstring> paths;for(const auto& row:rows)paths.insert(mwt::pathWide(row.second));

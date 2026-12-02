@@ -322,6 +322,11 @@ void scan(bool scrolling,bool revalidate){
     if(dataReset)InvalidateRect(list,nullptr,FALSE);
     else for(int r:justRevealed)invalidateCell(r);
   }
+  if(rowPathCache.size()>1536){
+    int keepFirst=std::max(0,first-512),keepLast=last+512;
+    rowPathCache.erase(rowPathCache.begin(),rowPathCache.lower_bound(keepFirst));
+    rowPathCache.erase(rowPathCache.lower_bound(keepLast),rowPathCache.end());
+  }
   std::set<std::wstring> paths;for(const auto& row:rows)paths.insert(mwt::pathWide(row.second));
   if(source&&paths.find(mwt::pathWide(sourcePath))==paths.end())stopSource();
   cancelHiddenReads(paths);

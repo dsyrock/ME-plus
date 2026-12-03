@@ -29,7 +29,7 @@ jobs:
             runner: ubuntu-22.04-arm
             plugin: reaper_ME+.so
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-15-intel
             plugin: reaper_ME+.dylib
             flags: -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DCMAKE_OSX_ARCHITECTURES=arm64
           - platform: macos-x64
@@ -59,6 +59,11 @@ jobs:
           plugin='package/${{ matrix.plugin }}'
           symbols=$(nm -gU "$plugin")
           grep -w _ReaperPluginEntry <<< "$symbols"
+          if [[ '${{ matrix.platform }}' == 'macos-arm64' ]]; then
+            lipo "$plugin" -verify_arch arm64
+          else
+            lipo "$plugin" -verify_arch x86_64
+          fi
           codesign --force --sign - "$plugin"
           codesign --verify "$plugin"
       - name: Package ME+

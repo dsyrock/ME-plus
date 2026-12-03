@@ -13,29 +13,36 @@ target_include_directories(me_plus PRIVATE core)
 find_package(Threads REQUIRED)
 target_link_libraries(me_plus PRIVATE Threads::Threads)
 
+include(FetchContent)
+FetchContent_Declare(reaper_sdk
+  GIT_REPOSITORY https://github.com/justinfrankel/reaper-sdk.git
+  GIT_TAG 61cc0d4ada1e4d8438186ed8ba5e5f9d72b148b9
+  GIT_SUBMODULES ""
+  SOURCE_SUBDIR _headers_only)
+FetchContent_MakeAvailable(reaper_sdk)
+set(sdk_dir "${CMAKE_CURRENT_BINARY_DIR}/sdk")
+foreach(header reaper_plugin.h reaper_plugin_functions.h)
+  configure_file("${reaper_sdk_SOURCE_DIR}/sdk/${header}" "${sdk_dir}/reaper/${header}" COPYONLY)
+endforeach()
+target_include_directories(me_plus SYSTEM PRIVATE "${sdk_dir}/reaper")
+
 if(WIN32)
   if(NOT MSVC)
     message(FATAL_ERROR "ME+ requires the MSVC ABI on Windows.")
   endif()
-  target_include_directories(me_plus SYSTEM PRIVATE third_party/reaper)
   target_compile_definitions(me_plus PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
   target_compile_options(me_plus PRIVATE /utf-8 /W4)
   set_property(TARGET me_plus PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   target_link_libraries(me_plus PRIVATE comctl32 gdi32 user32)
 elseif(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  include(FetchContent)
   FetchContent_Declare(wdl
     GIT_REPOSITORY https://github.com/justinfrankel/WDL.git
     GIT_TAG 03c6e564b881a41cb13441cfd7350e92ae1ddf4d
     SOURCE_SUBDIR _headers_only)
   FetchContent_MakeAvailable(wdl)
 
-  set(sdk_dir "${CMAKE_CURRENT_BINARY_DIR}/sdk")
-  foreach(header reaper_plugin.h reaper_plugin_functions.h)
-    configure_file("third_party/reaper/${header}" "${sdk_dir}/reaper/${header}" COPYONLY)
-  endforeach()
   file(CREATE_LINK "${wdl_SOURCE_DIR}/WDL" "${sdk_dir}/WDL" SYMBOLIC)
-  target_include_directories(me_plus SYSTEM PRIVATE "${sdk_dir}/reaper" "${sdk_dir}")
+  target_include_directories(me_plus SYSTEM PRIVATE "${sdk_dir}")
   target_compile_definitions(me_plus PRIVATE SWELL_PROVIDED_BY_APP NOMINMAX)
 
   if(APPLE)

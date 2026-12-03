@@ -1,5 +1,7 @@
 /build/
 /incoming/
+/third_party/
+/.github/
 /.vs/
 **/node_modules/
 **/.venv/

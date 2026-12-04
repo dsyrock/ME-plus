@@ -308,11 +308,14 @@ void dataTick(bool scrolling){
     if(result.result==mwt::PeakResult::Ready){
       wave.data=result.data;wave.state=1;++directReads;
       if(!result.diskHit)readers.saveThumbnail(result.job.path,wave.stamp,result.data);
-    }else if(fromFast){wave.fastTried=true;}
+    }else if(fromFast){
+      if(result.canceled){wave.fastTried=false;}
+      else{wave.fastTried=true;wave.state=-1;}
+    }
     else if(result.result==mwt::PeakResult::Stale)wave.changed=true;
   }
   const auto started=now();const uint64_t budgetMs=scrolling?2:6;
-  const unsigned maxInflight=std::max<unsigned>(4,readers.workerCount()*3);
+  const unsigned maxInflight=std::max<unsigned>(2,readers.workerCount()*2);
   for(const auto& row:rows){auto& wave=cache.at(row.second);if(wave.state||wave.loading)continue;
     auto widePath=mwt::pathWide(row.second);
     if(readers.diskEnabled()&&!wave.diskChecked){

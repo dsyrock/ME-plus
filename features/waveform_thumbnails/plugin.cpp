@@ -400,8 +400,8 @@ void takeDirectResults() {
     }else if(result.job.thumbnailOnly){
       wave.diskChecked=true;
     }else if(fromFastSource){
-      wave.fastTried=true;
-      ++directFallbacks;
+      if(result.canceled){wave.fastTried=false;}
+      else{wave.fastTried=true;wave.state=-1;++directFallbacks;}
     }else {
       if(result.result==mwt::PeakResult::Stale)wave.sourceChanged=true;
       ++directFallbacks;
@@ -411,7 +411,7 @@ void takeDirectResults() {
 void queueDirectReads(bool scrolling=false) {
   const auto started=GetTickCount64();
   const uint64_t budgetMs=scrolling?2:6;
-  const unsigned maxInflight=std::max<unsigned>(4,peakReaders.workerCount()*3);
+  const unsigned maxInflight=std::max<unsigned>(2,peakReaders.workerCount()*2);
   for(auto it=rows.lower_bound(windowFirst);it!=rows.end()&&it->first<windowEnd;++it) {
     int row=it->first;
     if(scrolling&&!visibleRow(row))continue;

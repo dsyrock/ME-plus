@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -15,7 +16,8 @@
 class PCM_source;
 
 namespace mwt {
-using FastDecodeFn = bool(*)(PCM_source*, double, double, int, bool, const std::atomic<bool>&, PeakData&);
+using FastDecodeFn = bool(*)(PCM_source*, double, double, int, bool,
+                             const std::atomic<bool>&, const std::atomic<bool>&, PeakData&);
 using SourceDestroyFn = void(*)(PCM_source*);
 
 struct PeakJob {
@@ -36,11 +38,17 @@ struct PeakCompletion {
   PeakData data;
   bool diskHit = false;
   bool fastDecoded = false;
+  bool canceled = false;
 };
 class PeakReaderPool {
+  struct ActiveJob {
+    std::wstring path;
+    std::shared_ptr<std::atomic<bool>> cancel;
+  };
   std::mutex mutex;
   std::condition_variable wake;
   std::deque<PeakJob> pending;
+  std::vector<ActiveJob> activeJobs;
   std::vector<PeakCompletion> completed;
   std::vector<std::thread> threads;
   std::atomic<unsigned> readyCount{0};
@@ -57,6 +65,7 @@ class PeakReaderPool {
 #endif
     for (;;) {
       PeakJob job;
+      std::shared_ptr<std::atomic<bool>> jobCancel;
       {
         std::unique_lock<std::mutex> lock(mutex);
         if (pending.empty() && !stopping) {
@@ -72,6 +81,8 @@ class PeakReaderPool {
         }
         job = std::move(pending.front());
         pending.pop_front();
+        jobCancel = std::make_shared<std::atomic<bool>>(false);
+        activeJobs.push_back({job.path, jobCancel});
         activeWorkers.fetch_add(1, std::memory_order_relaxed);
       }
       PeakCompletion result;
@@ -79,9 +90,11 @@ class PeakReaderPool {
       try {
         if (result.job.source && result.job.decodeFn) {
           if (result.job.decodeFn(result.job.source, result.job.length, result.job.sampleRate,
-                                  result.job.channels, result.job.isPcm, stoppingFlag, result.data)) {
+                                  result.job.channels, result.job.isPcm, stoppingFlag, *jobCancel, result.data)) {
             result.result = PeakResult::Ready;
             result.fastDecoded = true;
+          } else if (jobCancel->load(std::memory_order_relaxed)) {
+            result.canceled = true;
           }
         } else if (result.job.thumbnailOnly) {
           if (disk.lookup(result.job.path, result.job.stamp, result.data)) {
@@ -96,6 +109,9 @@ class PeakReaderPool {
       }
       activeWorkers.fetch_sub(1, std::memory_order_relaxed);
       std::lock_guard<std::mutex> lock(mutex);
+      for (auto it = activeJobs.begin(); it != activeJobs.end(); ++it) {
+        if (it->cancel == jobCancel) { activeJobs.erase(it); break; }
+      }
       if (!stopping) {
         completed.push_back(std::move(result));
         readyCount.fetch_add(1, std::memory_order_release);
@@ -141,7 +157,7 @@ public:
     stopping = false;
     stoppingFlag.store(false, std::memory_order_release);
     unsigned hw = std::thread::hardware_concurrency();
-    unsigned count = std::clamp<unsigned>(hw > 1 ? hw - 1 : 2, 2, 6);
+    unsigned count = std::clamp<unsigned>(hw > 1 ? hw / 2 : 2, 2, 4);
     try {
       for (unsigned i = 0; i < count; ++i) threads.emplace_back([this] { run(); });
     } catch (...) {
@@ -170,6 +186,11 @@ public:
         it = pending.erase(it);
       } else {
         ++it;
+      }
+    }
+    for (auto& active : activeJobs) {
+      if (paths.find(active.path) == paths.end() && active.cancel) {
+        active.cancel->store(true, std::memory_order_relaxed);
       }
     }
     return dropped;

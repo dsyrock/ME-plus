@@ -10,7 +10,10 @@ inline bool waveformExtension(std::string ext) {
   if(!ext.empty()&&ext.front()=='.')ext.erase(0,1);
   std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return c>='A'&&c<='Z'?char(c-'A'+'a'):char(c);});
   if(ext.empty())return false;
-  for(const char* blocked:{"xml","musicxml","mxl","mid","midi","kar","syx","rpp","rpp-bak","rtracktemplate","rfxchain","txt"})
+  for(const char* blocked:{
+    "xml","musicxml","mxl","mid","midi","kar","syx","rpp","rpp-bak","rtracktemplate","rfxchain","txt",
+    "mp4","mov","mkv","avi","webm","m4v","wmv","flv","mpg","mpeg","ts","mts","m2ts","vob","ogv","3gp","mxf"
+  })
     if(ext==blocked)return false;
   return true; // remaining formats still require IsMediaExtension(ext,false)
 }

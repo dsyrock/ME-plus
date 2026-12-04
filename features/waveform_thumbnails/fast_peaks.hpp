@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -104,15 +105,23 @@ struct FastSourceDecoder {
   bool usable() const { return abiState.load(std::memory_order_acquire) >= 0; }
 
   // Worker-thread peak extraction via PCM_source::GetSamples with windowed
-  // subsampling for long files.
+  // subsampling for long files, per-job cancellation, and a hard wall-clock cap.
   static bool compute(PCM_source* src, double len, double sr, int channels, bool isPcm,
-                      const std::atomic<bool>& stopFlag, PeakData& out) {
+                      const std::atomic<bool>& stopFlag, const std::atomic<bool>& cancelFlag,
+                      PeakData& out) {
     if (!src || !std::isfinite(len) || len <= 0.0 || !std::isfinite(sr) || sr < 1.0 || channels <= 0) {
       return false;
     }
     const int nch = std::max(1, std::min(channels, 2));
     const int64_t total = int64_t(len * sr);
     if (total < 1) return false;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto aborted = [&]() -> bool {
+      return stopFlag.load(std::memory_order_relaxed) ||
+             cancelFlag.load(std::memory_order_relaxed) ||
+             std::chrono::steady_clock::now() >= deadline;
+    };
 
     std::vector<double> buf(size_t(chunkFrames) * nch, 0.0);
     std::array<double, peakBins> hi{}, lo{};
@@ -144,7 +153,7 @@ struct FastSourceDecoder {
       auto colEnd = [&](int c) -> int64_t {
         return (int64_t(c + 1) * total + peakBins - 1) / peakBins;
       };
-      for (int64_t pos = 0; pos < total && !stopFlag.load(std::memory_order_relaxed); ) {
+      for (int64_t pos = 0; pos < total && !aborted(); ) {
         int want = int(std::min<int64_t>(chunkFrames, total - pos));
         int got = readAt(pos, want);
         if (got <= 0) break;
@@ -172,16 +181,20 @@ struct FastSourceDecoder {
         pos += got;
       }
     } else {
-      const int64_t win = std::max<int64_t>(2048, std::min<int64_t>(65536, fullLimit / peakBins));
-      for (int c = 0; c < peakBins && !stopFlag.load(std::memory_order_relaxed); ++c) {
+      // Long compressed files are expensive to random-seek; sample fewer strata
+      // and fill neighboring bins to avoid thrashing HDDs.
+      const int step = isPcm ? 1 : 4;
+      const int64_t win = std::max<int64_t>(2048, std::min<int64_t>(32768, fullLimit / (peakBins / step)));
+      for (int c = 0; c < peakBins && !aborted(); c += step) {
         int64_t rs = int64_t(c) * total / peakBins;
-        int64_t re = int64_t(c + 1) * total / peakBins;
+        int64_t re = int64_t(std::min(peakBins, c + step)) * total / peakBins;
         int64_t rl = re - rs;
         int64_t w = std::min(win, rl);
         if (w <= 0) continue;
         int64_t s = rs + (rl - w) / 2;
-        double curLo = lo[c], curHi = hi[c];
-        for (int64_t pos = s; pos < s + w && !stopFlag.load(std::memory_order_relaxed); ) {
+        double curLo = 1.0, curHi = -1.0;
+        bool blockSeen = false;
+        for (int64_t pos = s; pos < s + w && !aborted(); ) {
           int want = int(std::min<int64_t>(chunkFrames, s + w - pos));
           int got = readAt(pos, want);
           if (got <= 0) break;
@@ -190,15 +203,22 @@ struct FastSourceDecoder {
             if (v < curLo) curLo = v;
             if (v > curHi) curHi = v;
           }
-          seen[c] = true;
+          blockSeen = true;
           pos += got;
         }
-        lo[c] = curLo;
-        hi[c] = curHi;
+        if (blockSeen) {
+          for (int j = c; j < std::min(peakBins, c + step); ++j) {
+            lo[j] = curLo;
+            hi[j] = curHi;
+            seen[j] = true;
+          }
+        }
       }
     }
 
-    if (stopFlag.load(std::memory_order_relaxed)) return false;
+    if (stopFlag.load(std::memory_order_relaxed) || cancelFlag.load(std::memory_order_relaxed)) {
+      return false;
+    }
     PeakData result;
     int countSeen = 0;
     for (int i = 0; i < peakBins; ++i) {

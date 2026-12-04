@@ -53,6 +53,6 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
 
-生成的插件为 `build/Release/reaper_ME+.dll`。macOS 和 Linux 上使用 `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` 和 `cmake --build build --config Release`。CMake 会获取固定版本的 WDL。
+生成的插件位于 `plugin/` 文件夹，Windows 文件名为 `reaper_ME+.dll`。macOS 和 Linux 上使用 `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` 和 `cmake --build build --config Release`。CMake 会获取固定版本的 WDL。
 
 首次配置时，CMake 会自动获取固定版本的 Cockos SDK。其版权和许可随官方依赖保留。[REAPER Extensions SDK](https://www.reaper.fm/sdk/plugin/plugin.php)

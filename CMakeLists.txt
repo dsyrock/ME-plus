@@ -7,6 +7,8 @@ endif()
 
 add_library(me_plus MODULE core/plugin.cpp)
 set_target_properties(me_plus PROPERTIES PREFIX "" OUTPUT_NAME "reaper_ME+"
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/plugin/$<0:>"
+  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/plugin/$<0:>"
   CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN YES)
 target_include_directories(me_plus PRIVATE core)
